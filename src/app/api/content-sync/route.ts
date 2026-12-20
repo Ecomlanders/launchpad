@@ -70,7 +70,24 @@ interface TwitterApiResponse {
 async function scrapeTwitter(
   handle: string
 ): Promise<{ posts: ExtractedPost[]; error?: string }> {
-  const apiKey = process.env.TWITTER_API_IO_KEY;
+  const origin = process.env.X_TIMELINE_ORIGIN?.trim();
+  const key = process.env.X_TIMELINE_KEY?.trim();
+  let base = "https://api.twitterapi.io";
+  let apiKey = process.env.TWITTER_API_IO_KEY;
+  if (origin || key) {
+    let url: URL | undefined;
+    try {
+      if (origin) url = new URL(origin);
+    } catch {
+      // Report invalid settings without echoing the supplied URL.
+    }
+    if (!key || !url || url.protocol !== "https:" || url.pathname !== "/" ||
+        url.username || url.password || url.search || url.hash) {
+      return { posts: [], error: "Set X_TIMELINE_ORIGIN to a trusted HTTPS origin and provide X_TIMELINE_KEY" };
+    }
+    base = url.origin;
+    apiKey = key;
+  }
   if (!apiKey) {
     return { posts: [], error: "TWITTER_API_IO_KEY not configured" };
   }
@@ -78,13 +95,15 @@ async function scrapeTwitter(
   try {
     const allTweets: TwitterApiTweet[] = [];
     let cursor = "";
-    const maxPages = 30; // Safety cap — 20 tweets/page × 30 = 600 max
+    const maxPages = 30;
+    const seenCursors = new Set<string>();
+    const seenIds = new Set<string>();
     const cutoffDate = new Date();
     cutoffDate.setDate(cutoffDate.getDate() - 90);
     let reachedCutoff = false;
 
     for (let page = 0; page < maxPages; page++) {
-      // Free tier: 1 request per 5 seconds
+      // Preserve the existing pacing between pages.
       if (page > 0) await new Promise((r) => setTimeout(r, 5500));
 
       const params = new URLSearchParams({
@@ -93,22 +112,21 @@ async function scrapeTwitter(
       });
       if (cursor) params.set("cursor", cursor);
 
-      const url = `https://api.twitterapi.io/twitter/user/last_tweets?${params}`;
+      const url = `${base}/twitter/user/last_tweets?${params}`;
 
       console.log(`[twitter] Fetching page ${page + 1} for @${handle}`);
 
       const res = await fetch(url, {
         headers: { "X-API-Key": apiKey },
+        redirect: "error",
       });
 
       if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        console.error(`[twitter] API error (${res.status}):`, errText.slice(0, 300));
         if (allTweets.length === 0) {
-          return {
-            posts: [],
-            error: `Twitter API error (${res.status}): ${errText.slice(0, 200)}`,
-          };
+          const error = res.status === 410
+            ? "Timeline endpoint retired (410). Check X_TIMELINE_ORIGIN and X_TIMELINE_KEY."
+            : `Twitter API error (${res.status})`;
+          return { posts: [], error };
         }
         break; // Use whatever we got so far
       }
@@ -127,11 +145,14 @@ async function scrapeTwitter(
           reachedCutoff = true;
           break;
         }
+        if (!t.id || seenIds.has(t.id)) continue;
+        seenIds.add(t.id);
         allTweets.push(t);
       }
 
       if (reachedCutoff) break;
-      if (!data.has_next_page || !data.next_cursor) break;
+      if (!data.has_next_page || !data.next_cursor || seenCursors.has(data.next_cursor)) break;
+      seenCursors.add(data.next_cursor);
       cursor = data.next_cursor;
     }
 
